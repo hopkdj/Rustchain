@@ -23,10 +23,65 @@ CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 INSTALL_DIR="$HOME/.rustchain"
-MINER_URL="https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/rustchain_universal_miner.py"
-FINGERPRINT_URL="https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners/fingerprint_checks.py"
+REPO_BASE="https://raw.githubusercontent.com/Scottcjn/Rustchain/main/miners"
+CHECKSUMS_URL="$REPO_BASE/checksums.sha256"
+
+# Detect platform
+_detect_platform() {
+    local os=$(uname -s)
+    case "$os" in
+        Linux)  echo "linux" ;;
+        Darwin) echo "macos" ;;
+        *)      echo "unknown" ;;
+    esac
+}
+
+PLATFORM=$(_detect_platform)
+MINER_URL="$REPO_BASE/$PLATFORM/rustchain_${PLATFORM}_miner.py"
+FINGERPRINT_URL="$REPO_BASE/$PLATFORM/fingerprint_checks.py"
 NODE_URL="https://50.28.86.131"
-VERSION="1.0.0"
+VERSION="1.1.0"
+
+# ─── Hash Verification ────────────────────────────────────────────────
+
+_verify_checksum() {
+    local filepath="$1"
+    local filename=$(basename "$filepath")
+    local checksums_file="$2"
+
+    if [ ! -f "$checksums_file" ]; then
+        echo -e "${YELLOW}  Warning: checksums file not found, skipping verification${NC}"
+        return 0
+    fi
+
+    local expected_hash=$(grep "$filename" "$checksums_file" | head -1 | awk '{print $1}')
+    if [ -z "$expected_hash" ]; then
+        echo -e "${YELLOW}  Warning: no checksum found for $filename, skipping verification${NC}"
+        return 0
+    fi
+
+    local actual_hash
+    if command -v sha256sum &>/dev/null; then
+        actual_hash=$(sha256sum "$filepath" | awk '{print $1}')
+    elif command -v shasum &>/dev/null; then
+        actual_hash=$(shasum -a 256 "$filepath" | awk '{print $1}')
+    else
+        echo -e "${YELLOW}  Warning: no sha256sum/shasum available, skipping verification${NC}"
+        return 0
+    fi
+
+    if [ "$actual_hash" != "$expected_hash" ]; then
+        echo -e "${RED}  ERROR: Checksum mismatch for $filename!${NC}"
+        echo -e "${RED}    Expected: $expected_hash${NC}"
+        echo -e "${RED}    Got:      $actual_hash${NC}"
+        echo -e "${RED}  This file may be corrupted or tampered with. Aborting.${NC}"
+        rm -f "$filepath"
+        return 1
+    fi
+
+    echo -e "${GREEN}  ✓ Checksum verified: $filename${NC}"
+    return 0
+}
 
 # ─── Parse Arguments ─────────────────────────────────────────────────
 
@@ -173,17 +228,27 @@ fi
 # ─── Download Miner ──────────────────────────────────────────────────
 
 echo ""
-echo -e "${GREEN}[4/6]${NC} Downloading miner..."
+echo -e "${GREEN}[4/6]${NC} Downloading and verifying miner..."
 
 mkdir -p "$INSTALL_DIR"
 
-# Download miner script
+# Download checksums file first for verification
+CHECKSUMS_FILE="$INSTALL_DIR/checksums.sha256"
 if command -v curl &>/dev/null; then
-    curl -fsSL "$MINER_URL" -o "$INSTALL_DIR/rustchain_miner.py" --insecure 2>/dev/null
-    curl -fsSL "$FINGERPRINT_URL" -o "$INSTALL_DIR/fingerprint_checks.py" --insecure 2>/dev/null
+    curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE" 2>/dev/null || \
+        echo -e "${YELLOW}  Warning: Could not download checksums file${NC}"
 elif command -v wget &>/dev/null; then
-    wget -q "$MINER_URL" -O "$INSTALL_DIR/rustchain_miner.py" --no-check-certificate 2>/dev/null
-    wget -q "$FINGERPRINT_URL" -O "$INSTALL_DIR/fingerprint_checks.py" --no-check-certificate 2>/dev/null
+    wget -q "$CHECKSUMS_URL" -O "$CHECKSUMS_FILE" 2>/dev/null || \
+        echo -e "${YELLOW}  Warning: Could not download checksums file${NC}"
+fi
+
+# Download miner script (HTTPS only, no --insecure)
+if command -v curl &>/dev/null; then
+    curl -fsSL "$MINER_URL" -o "$INSTALL_DIR/rustchain_miner.py" 2>/dev/null
+    curl -fsSL "$FINGERPRINT_URL" -o "$INSTALL_DIR/fingerprint_checks.py" 2>/dev/null
+elif command -v wget &>/dev/null; then
+    wget -q "$MINER_URL" -O "$INSTALL_DIR/rustchain_miner.py" 2>/dev/null
+    wget -q "$FINGERPRINT_URL" -O "$INSTALL_DIR/fingerprint_checks.py" 2>/dev/null
 else
     echo -e "${RED}  Neither curl nor wget found. Cannot download.${NC}"
     exit 1
@@ -194,7 +259,11 @@ if [ ! -s "$INSTALL_DIR/rustchain_miner.py" ]; then
     exit 1
 fi
 
-echo "  Downloaded to: $INSTALL_DIR/"
+# Verify downloaded files against checksums
+_verify_checksum "$INSTALL_DIR/rustchain_miner.py" "$CHECKSUMS_FILE" || exit 1
+_verify_checksum "$INSTALL_DIR/fingerprint_checks.py" "$CHECKSUMS_FILE" || exit 1
+
+echo "  Downloaded and verified to: $INSTALL_DIR/"
 
 # ─── Create Config ───────────────────────────────────────────────────
 
